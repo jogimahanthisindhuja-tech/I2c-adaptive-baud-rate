@@ -1,1 +1,789 @@
+fixed baud rate source code
 
+`timescale 1ns / 1ps
+// I2C MASTER - FIXED 100 kHz
+// System clock = 100 MHz
+// Divider = 250
+module i2c_master_fixed (
+    input  wire clk,
+    input  wire rst,
+    input  wire start,
+    input  wire [6:0] addr,
+    input  wire [7:0] data_in,
+    inout  wire scl,
+    inout  wire sda,
+    output reg busy,
+    output reg done,
+    output reg ack_error
+);
+
+    parameter integer DIV = 250;
+
+    reg [15:0] divider_count;
+    reg tick;
+
+    reg scl_drive_low;
+    reg sda_drive_low;
+
+    assign scl = scl_drive_low ? 1'b0 : 1'bz;
+    assign sda = sda_drive_low ? 1'b0 : 1'bz;
+
+    localparam IDLE      = 0;
+    localparam START1    = 1;
+    localparam START2    = 2;
+    localparam SEND_LOW  = 3;
+    localparam SEND_HIGH = 4;
+    localparam ACK_LOW   = 5;
+    localparam ACK_HIGH  = 6;
+    localparam STOP1     = 7;
+    localparam STOP2     = 8;
+    localparam FINISH    = 9;
+
+    reg [3:0] state;
+    reg [7:0] tx_byte;
+    reg [2:0] bit_count;
+    reg byte_select;
+    reg [1:0] phase;
+
+    // Generate one enable pulse every DIV clocks
+    always @(posedge clk or posedge rst) begin
+        if (rst) begin
+            divider_count <= 0;
+            tick <= 0;
+        end else begin
+            tick <= 0;
+            if (busy) begin
+                if (divider_count == DIV-1) begin
+                    divider_count <= 0;
+                    tick <= 1;
+                end else begin
+                    divider_count <= divider_count + 1'b1;
+                end
+            end else begin
+                divider_count <= 0;
+            end
+        end
+    end
+
+    // Master state machine
+    always @(posedge clk or posedge rst) begin
+        if (rst) begin
+            state <= IDLE;
+            busy <= 0;
+            done <= 0;
+            ack_error <= 0;
+            scl_drive_low <= 0;
+            sda_drive_low <= 0;
+            bit_count <= 7;
+            byte_select <= 0;
+            phase <= 0;
+            tx_byte <= 0;
+        end else begin
+            done <= 0;
+
+            if (state == IDLE) begin
+                busy <= 0;
+                scl_drive_low <= 0;
+                sda_drive_low <= 0;
+
+                if (start) begin
+                    busy <= 1;
+                    ack_error <= 0;
+                    tx_byte <= {addr, 1'b0};
+                    bit_count <= 7;
+                    byte_select <= 0;
+                    state <= START1;
+                end
+            end else if (tick) begin
+                case (state)
+
+                    START1: begin
+                        scl_drive_low <= 0;
+                        sda_drive_low <= 0;
+                        state <= START2;
+                    end
+
+                    START2: begin
+                        sda_drive_low <= 1;
+                        state <= SEND_LOW;
+                    end
+
+                    SEND_LOW: begin
+                        scl_drive_low <= 1;
+                        sda_drive_low <= ~tx_byte[bit_count];
+                        state <= SEND_HIGH;
+                    end
+
+                    SEND_HIGH: begin
+                        scl_drive_low <= 0;
+
+                        if (bit_count == 0)
+                            state <= ACK_LOW;
+                        else begin
+                            bit_count <= bit_count - 1'b1;
+                            state <= SEND_LOW;
+                        end
+                    end
+
+                    ACK_LOW: begin
+                        scl_drive_low <= 1;
+                        sda_drive_low <= 0;
+                        state <= ACK_HIGH;
+                    end
+
+                    ACK_HIGH: begin
+                        scl_drive_low <= 0;
+
+                        if (sda == 1'b1)
+                            ack_error <= 1;
+
+                        if (byte_select == 0) begin
+                            byte_select <= 1;
+                            tx_byte <= data_in;
+                            bit_count <= 7;
+                            state <= SEND_LOW;
+                        end else begin
+                            state <= STOP1;
+                        end
+                    end
+
+                    STOP1: begin
+                        scl_drive_low <= 1;
+                        sda_drive_low <= 1;
+                        state <= STOP2;
+                    end
+
+                    STOP2: begin
+                        scl_drive_low <= 0;
+                        sda_drive_low <= 0;
+                        state <= FINISH;
+                    end
+
+                    FINISH: begin
+                        busy <= 0;
+                        done <= 1;
+                        state <= IDLE;
+                    end
+
+                    default: state <= IDLE;
+
+                endcase
+            end
+        end
+    end
+
+endmodule
+
+// I2C SLAVE
+// Address = 0x50
+// Receives one data byte
+
+module i2c_slave_fixed (
+    input wire rst,
+    input wire scl,
+    inout wire sda,
+    output reg [7:0] rx_data,
+    output reg rx_valid
+);
+
+    parameter [6:0] SLAVE_ADDR = 7'h50;
+
+    reg sda_drive_low;
+    assign sda = sda_drive_low ? 1'b0 : 1'bz;
+
+    reg [7:0] shift_reg;
+    reg [3:0] bit_count;
+    reg [1:0] byte_state;
+    reg ack_active;
+
+    // Receive address and data
+    always @(posedge scl or posedge rst) begin
+        if (rst) begin
+            shift_reg <= 0;
+            bit_count <= 0;
+            byte_state <= 0;
+            rx_data <= 0;
+            rx_valid <= 0;
+        end
+        else begin
+            if (ack_active) begin
+                bit_count <= 0;
+            end
+            else if (bit_count < 8) begin
+                shift_reg <= {shift_reg[6:0], sda};
+                bit_count <= bit_count + 1'b1;
+
+                if (bit_count == 7) begin
+                    if (byte_state == 0) begin
+                        if ({shift_reg[6:0], sda} ==
+                            {SLAVE_ADDR, 1'b0})
+                            byte_state <= 1;
+                        else
+                            byte_state <= 3;
+                    end
+                    else if (byte_state == 1) begin
+                        rx_data <= {shift_reg[6:0], sda};
+                        rx_valid <= 1;
+                        byte_state <= 2;
+                    end
+                end
+            end
+        end
+    end
+
+    // Generate ACK
+    always @(negedge scl or posedge rst) begin
+        if (rst) begin
+            sda_drive_low <= 0;
+            ack_active <= 0;
+        end
+        else begin
+            if (bit_count == 8 && !ack_active) begin
+                if (byte_state == 1 || byte_state == 2)
+                    sda_drive_low <= 1;
+
+                ack_active <= 1;
+            end
+            else if (ack_active) begin
+                sda_drive_low <= 0;
+                ack_active <= 0;
+            end
+        end
+    end
+
+endmodule
+
+
+
+// TESTBENCH --------------------------------------------------------------------
+
+
+`timescale 1ns / 1ps
+module tb_i2c_fixed;
+
+    // Inputs
+    reg clk;
+    reg rst;
+    reg start;
+
+    reg [6:0] addr;
+    reg [7:0] data_in;
+
+    // I2C open-drain bus with pull-ups
+    tri1 scl;
+    tri1 sda;
+
+    // Master outputs
+    wire busy;
+    wire done;
+    wire ack_error;
+
+    // Slave outputs
+    wire [7:0] rx_data;
+    wire rx_valid;
+
+    // 100 MHz clock (10 ns period)
+    always #5 clk = ~clk;
+
+    // Instantiate I2C Master
+    i2c_master_fixed #(
+        .DIV(250)
+    ) master (
+        .clk(clk),
+        .rst(rst),
+        .start(start),
+        .addr(addr),
+        .data_in(data_in),
+        .scl(scl),
+        .sda(sda),
+        .busy(busy),
+        .done(done),
+        .ack_error(ack_error)
+    );
+
+    // Instantiate I2C Slave
+    i2c_slave_fixed #(
+        .SLAVE_ADDR(7'h50)
+    ) slave (
+        .rst(rst),
+        .scl(scl),
+        .sda(sda),
+        .rx_data(rx_data),
+        .rx_valid(rx_valid)
+    );
+
+    // Test sequence
+    initial begin
+
+        clk = 0;
+        rst = 1;
+        start = 0;
+
+        addr = 7'h50;
+        data_in = 8'hA5;
+
+        $display("-----");
+        $display("I2C FIXED BAUD RATE TEST");
+        $display("System Clock = 100 MHz");
+        $display("I2C Clock = 100 kHz");
+        $display("Slave Address = 0x50");
+        $display("Transmitted Data = A5");
+        $display("----");
+
+        // Reset
+        #100;
+        rst = 0;
+
+        // Start transaction
+        #100;
+        start = 1;
+        #10;
+        start = 0;
+
+        // Wait for master transaction to finish
+        wait(done == 1);
+
+        #100;
+
+        $display("Master Busy     = %b", busy);
+        $display("Transaction Done = %b", done);
+        $display("ACK Error       = %b", ack_error);
+        $display("Received Data   = %h", rx_data);
+        $display("RX Valid        = %b", rx_valid);
+
+        if (rx_valid && rx_data == 8'hA5 && !ack_error)
+            $display("TEST PASSED");
+        else
+            $display("TEST FAILED");
+
+        #100;
+        $finish;
+    end
+
+    // Simulation timeout
+    initial begin
+        #10000000;
+        $display("ERROR: SIMULATION TIMEOUT");
+        $finish;
+    end
+
+endmodule
+
+
+
+//adaptive baud rate source code-----------------------------------------------------------------------------------
+`timescale 1ns / 1ps
+
+module i2c_master_adaptive (
+    input wire clk,
+    input wire rst,
+    input wire start,
+
+    input wire [1:0] baud_sel,
+
+    input wire [6:0] addr,
+    input wire [7:0] data_in,
+
+    inout wire scl,
+    inout wire sda,
+
+    output reg busy,
+    output reg done,
+    output reg ack_error
+);
+
+    // 100 MHz system clock
+    // Divider values give the selected I2C rates.
+
+    reg [15:0] divider_count;
+    reg [15:0] active_div;
+    reg [15:0] selected_div;
+
+    reg tick;
+
+    reg scl_drive_low;
+    reg sda_drive_low;
+
+    assign scl = scl_drive_low ? 1'b0 : 1'bz;
+    assign sda = sda_drive_low ? 1'b0 : 1'bz;
+
+    // Select baud rate
+    always @(*) begin
+        case (baud_sel)
+            2'b00: selected_div = 500; // 100 kHz
+            2'b01: selected_div = 250; // 200 kHz
+            2'b10: selected_div = 125; // 400 kHz
+            2'b11: selected_div = 50;  // 1 MHz
+            default: selected_div = 500;
+        endcase
+    end
+
+    // Generate tick using selected divider
+    always @(posedge clk or posedge rst) begin
+        if (rst) begin
+            divider_count <= 0;
+            tick <= 0;
+        end
+        else begin
+            tick <= 0;
+
+            if (busy) begin
+                if (divider_count >= active_div - 1'b1) begin
+                    divider_count <= 0;
+                    tick <= 1;
+                end
+                else begin
+                    divider_count <= divider_count + 1'b1;
+                end
+            end
+            else begin
+                divider_count <= 0;
+            end
+        end
+    end
+
+    // I2C master state machine
+    localparam IDLE      = 0;
+    localparam START1    = 1;
+    localparam START2    = 2;
+    localparam SEND_LOW  = 3;
+    localparam SEND_HIGH = 4;
+    localparam ACK_LOW   = 5;
+    localparam ACK_HIGH  = 6;
+    localparam STOP1     = 7;
+    localparam STOP2     = 8;
+    localparam FINISH    = 9;
+
+    reg [3:0] state;
+    reg [7:0] tx_byte;
+    reg [2:0] bit_count;
+    reg byte_select;
+
+    always @(posedge clk or posedge rst) begin
+
+        if (rst) begin
+            state <= IDLE;
+            busy <= 0;
+            done <= 0;
+            ack_error <= 0;
+
+            scl_drive_low <= 0;
+            sda_drive_low <= 0;
+
+            bit_count <= 7;
+            byte_select <= 0;
+            tx_byte <= 0;
+
+            active_div <= 500;
+        end
+
+        else begin
+            done <= 0;
+
+            if (state == IDLE) begin
+
+                busy <= 0;
+                scl_drive_low <= 0;
+                sda_drive_low <= 0;
+
+                if (start) begin
+
+                    // Lock selected baud rate
+                    // for this transaction
+                    active_div <= selected_div;
+
+                    busy <= 1;
+                    ack_error <= 0;
+
+                    tx_byte <= {addr, 1'b0};
+                    bit_count <= 7;
+                    byte_select <= 0;
+
+                    state <= START1;
+                end
+            end
+
+            else if (tick) begin
+
+                case (state)
+
+                    START1: begin
+                        scl_drive_low <= 0;
+                        sda_drive_low <= 0;
+                        state <= START2;
+                    end
+
+                    START2: begin
+                        sda_drive_low <= 1;
+                        state <= SEND_LOW;
+                    end
+
+                    SEND_LOW: begin
+                        scl_drive_low <= 1;
+                        sda_drive_low <= ~tx_byte[bit_count];
+                        state <= SEND_HIGH;
+                    end
+
+                    SEND_HIGH: begin
+                        scl_drive_low <= 0;
+
+                        if (bit_count == 0)
+                            state <= ACK_LOW;
+                        else begin
+                            bit_count <= bit_count - 1'b1;
+                            state <= SEND_LOW;
+                        end
+                    end
+
+                    ACK_LOW: begin
+                        scl_drive_low <= 1;
+                        sda_drive_low <= 0;
+                        state <= ACK_HIGH;
+                    end
+
+                    ACK_HIGH: begin
+                        scl_drive_low <= 0;
+
+                        if (sda == 1'b1)
+                            ack_error <= 1;
+
+                        if (byte_select == 0) begin
+                            byte_select <= 1;
+                            tx_byte <= data_in;
+                            bit_count <= 7;
+                            state <= SEND_LOW;
+                        end
+                        else begin
+                            state <= STOP1;
+                        end
+                    end
+
+                    STOP1: begin
+                        scl_drive_low <= 1;
+                        sda_drive_low <= 1;
+                        state <= STOP2;
+                    end
+
+                    STOP2: begin
+                        scl_drive_low <= 0;
+                        sda_drive_low <= 0;
+                        state <= FINISH;
+                    end
+
+                    FINISH: begin
+                        busy <= 0;
+                        done <= 1;
+                        state <= IDLE;
+                    end
+
+                    default: begin
+                        state <= IDLE;
+                    end
+
+                endcase
+            end
+        end
+    end
+
+endmodule
+module i2c_slave_adaptive (
+    input wire rst,
+    input wire scl,
+    inout wire sda,
+    output reg [7:0] rx_data,
+    output reg rx_valid
+);
+
+    parameter [6:0] SLAVE_ADDR = 7'h50;
+
+    reg sda_drive_low;
+    assign sda = sda_drive_low ? 1'b0 : 1'bz;
+
+    reg [7:0] shift_reg;
+    reg [3:0] bit_count;
+    reg [1:0] byte_state;
+    reg ack_active;
+
+    // Receive address and data
+    always @(posedge scl or posedge rst) begin
+        if (rst) begin
+            shift_reg <= 0;
+            bit_count <= 0;
+            byte_state <= 0;
+            rx_data <= 0;
+            rx_valid <= 0;
+        end
+        else begin
+            if (ack_active) begin
+                bit_count <= 0;
+            end
+            else if (bit_count < 8) begin
+                shift_reg <= {shift_reg[6:0], sda};
+                bit_count <= bit_count + 1'b1;
+
+                if (bit_count == 7) begin
+                    if (byte_state == 0) begin
+                        if ({shift_reg[6:0], sda} ==
+                            {SLAVE_ADDR, 1'b0})
+                            byte_state <= 1;
+                        else
+                            byte_state <= 3;
+                    end
+                    else if (byte_state == 1) begin
+                        rx_data <= {shift_reg[6:0], sda};
+                        rx_valid <= 1;
+                        byte_state <= 2;
+                    end
+                end
+            end
+        end
+    end
+
+    // Generate ACK
+    always @(negedge scl or posedge rst) begin
+        if (rst) begin
+            sda_drive_low <= 0;
+            ack_active <= 0;
+        end
+        else begin
+            if (bit_count == 8 && !ack_active) begin
+                if (byte_state == 1 || byte_state == 2)
+                    sda_drive_low <= 1;
+
+                ack_active <= 1;
+            end
+            else if (ack_active) begin
+                sda_drive_low <= 0;
+                ack_active <= 0;
+            end
+        end
+    end
+
+endmodule
+
+//testbench -------------------------------------------------------
+`timescale 1ns / 1ps
+
+module tb_i2c_adaptive;
+
+    reg clk;
+    reg rst;
+    reg start;
+
+    reg [1:0] baud_sel;
+    reg [6:0] addr;
+    reg [7:0] data_in;
+
+    tri1 scl;
+    tri1 sda;
+
+    wire busy;
+    wire done;
+    wire ack_error;
+
+    wire [7:0] rx_data;
+    wire rx_valid;
+
+    // Adaptive I2C Master
+    i2c_master_adaptive master (
+        .clk(clk),
+        .rst(rst),
+        .start(start),
+        .baud_sel(baud_sel),
+        .addr(addr),
+        .data_in(data_in),
+        .scl(scl),
+        .sda(sda),
+        .busy(busy),
+        .done(done),
+        .ack_error(ack_error)
+    );
+
+    // I2C Slave
+    i2c_slave_adaptive #(
+        .SLAVE_ADDR(7'h50)
+    ) slave (
+        .rst(rst),
+        .scl(scl),
+        .sda(sda),
+        .rx_data(rx_data),
+        .rx_valid(rx_valid)
+    );
+
+    // 100 MHz system clock
+    always #5 clk = ~clk;
+
+    initial begin
+
+        // Initial values
+        clk = 0;
+        rst = 1;
+        start = 0;
+
+        // Select 100 kHz
+        baud_sel = 2'b01;
+
+        // Slave address and transmitted data
+        addr = 7'h50;
+        data_in = 8'hA5;
+
+        // Apply reset
+        #100;
+        rst = 0;
+
+        // Start I2C transaction
+        #100;
+        start = 1;
+
+        #10;
+        start = 0;
+
+        // Wait for transaction completion
+        wait(done == 1);
+
+        #20;
+
+        $display("----");
+        $display(" ADAPTIVE I2C SIMULATION RESULT ");
+        $display("-------");
+
+        $display("Selected baud rate = 100 kHz");
+        $display("Transmitted data   = %h", data_in);
+        $display("Received data      = %h", rx_data);
+        $display("RX Valid           = %b", rx_valid);
+        $display("ACK Error          = %b", ack_error);
+        $display("Busy               = %b", busy);
+
+        if (rx_data == 8'hA5 &&
+            rx_valid == 1'b1 &&
+            ack_error == 1'b0) begin
+
+            $display("RESULT: PASS");
+
+        end
+        else begin
+
+            $display("RESULT: FAIL");
+
+        end
+
+        $display("-----");
+
+        $finish;
+    end
+
+    // Simulation timeout
+    initial begin
+    #1000000;
+
+    if (done !== 1'b1) begin
+        $display("ERROR: Transaction did not complete");
+        $display("busy = %b", busy);
+        $display("rx_data = %h", rx_data);
+        $display("rx_valid = %b", rx_valid);
+        $display("ack_error = %b", ack_error);
+        $finish;
+    end
+end
+
+endmodule
